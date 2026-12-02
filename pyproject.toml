@@ -30,6 +30,7 @@ dev = [
     "ruff>=0.14",
     "py2app>=0.28.10",
     "setuptools",
+    "dmgbuild>=2.0.0",
 ]
 
 [tool.uv]

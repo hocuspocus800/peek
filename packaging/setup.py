@@ -79,7 +79,9 @@ OPTIONS = {
     # take; included by module instead.
     # _cffi_backend: cryptography (ID-token checks) needs it; py2app misses it.
     "includes": ["keyring.backends.macOS", "google.genai", "google.genai.types", "_cffi_backend"],
-    "excludes": ["tkinter", "_tkinter", "Tkinter", "test", "unittest", "pytest", "ruff"],
+    # tests: only --self-test-solve imports them (it says so when they are missing);
+    # a bundle shared with other people carries no test code.
+    "excludes": ["tkinter", "_tkinter", "Tkinter", "test", "tests", "unittest", "pytest", "ruff"],
     "dylib_excludes": ["Tcl.framework", "Tk.framework"],
     # One architecture per build (py2app cannot merge them). Override with PEEK_ARCH.
     "arch": os.environ.get("PEEK_ARCH", platform.machine()),

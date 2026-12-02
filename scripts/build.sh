@@ -51,6 +51,24 @@ BUILD_LOG="$ROOT/build/py2app.log"
 ) > "$BUILD_LOG" 2>&1 || { tail -40 "$BUILD_LOG"; echo "py2app failed; full log: $BUILD_LOG" >&2; exit 1; }
 tail -3 "$BUILD_LOG"
 
+if [[ "$MODE" == "release" ]]; then
+  # No paths of the build machine in a bundle that may go to other Macs: py2app
+  # records its Python in Info.plist (informational; the launcher does not use it),
+  # and compiled files, loose or inside python3xx.zip, carry the home folder
+  # (co_filename, _sysconfigdata). scrub_bundle.py replaces it and then fails the
+  # build if it is still anywhere in the bundle.
+  /usr/libexec/PlistBuddy -c "Delete :PythonInfoDict:PythonExecutable" \
+    "$APP/Contents/Info.plist" 2>/dev/null || true
+  uv run ${UV_PY[@]+"${UV_PY[@]}"} --quiet python "$ROOT/scripts/scrub_bundle.py" "$APP"
+  # Which commit this is, for scripts/make-dmg.sh: "-dirty" when peek/ or
+  # packaging/ had changes (untracked files included) at build time.
+  COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+  if [[ -n "$(git -C "$ROOT" status --porcelain -- peek packaging 2>/dev/null)" ]]; then
+    COMMIT="$COMMIT-dirty"
+  fi
+  /usr/libexec/PlistBuddy -c "Add :PeekBuildCommit string $COMMIT" "$APP/Contents/Info.plist"
+fi
+
 # Extended attributes (Finder info, quarantine, iCloud) make codesign fail.
 # -s: do not follow symlinks. Alias bundles contain dangling links (site.pyc,
 # config) and links into .venv, which must not be touched.

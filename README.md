@@ -135,6 +135,23 @@ open dist/Peek.app --args --debug    # --debug adds a Diagnostics submenu and ve
   x86_64 Python in `.venv-x86_64`. Only one Peek runs at a time: quit the other
   before opening it.
 - Logs: `~/Library/Logs/Peek/peek.log` (secrets are redacted before anything is written).
+
+### Sharing Peek (disk image)
+
+```bash
+scripts/make-dmg.sh                  # release build from main, then dist/Peek-<version>.dmg
+PEEK_ARCH=x86_64 scripts/make-dmg.sh # Intel: dist-x86_64/Peek-<version>-x86_64.dmg
+```
+
+- The disk opens on a window with Peek, a shortcut to Applications to drag it
+  onto, and "How to open Peek.txt" (dmgbuild lays it out; no Finder automation).
+- It is made from `main` only, with no uncommitted changes in `peek/`; the bundle
+  carries no tests and no paths of the build machine.
+- Peek is signed with the local "Peek Dev" certificate, not an Apple Developer ID,
+  and is not notarized: on another Mac the first open is blocked until the user
+  clicks **Open Anyway** in System Settings → Privacy & Security (macOS 15 and
+  later) or right-clicks → Open (macOS 14). The disk explains this. Only a paid
+  Apple Developer ID plus notarization removes that step.
 - Offscreen renders of the custom-drawn UI, for checking against Figma:
   `uv run python -m peek.snapshot /tmp/peek-snapshots`.
 
