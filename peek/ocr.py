@@ -64,7 +64,11 @@ class Recognizer:
                     raise OcrCancelled
                 self._request = request
             try:
-                handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cgimage, {})
+                # No options: None, not {}. A Python dict reaches Vision as a PyObjC
+                # proxy, and macOS 27 rejects that ("key does not exist").
+                handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(
+                    cgimage, None
+                )
                 ok, error = handler.performRequests_error_([request], None)
             finally:
                 with self._lock:
