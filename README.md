@@ -67,6 +67,23 @@ Peek opens a **Welcome to Peek** window:
   box on the picture of your display to move it, drag an edge or corner to resize
   it; the text is sized to fit the box. Its colour is yours to pick (yellow by
   default). Asking for the working costs more output tokens per capture.
+- **Relay** (off by default): **Use relay** sends Claude's requests to an address
+  you paste (your own server) instead of `api.anthropic.com`; the relay passes
+  them on to Anthropic. Only Claude uses it for now. The address is kept in
+  `settings.json` (it is not a secret). Peek adds `/v1/...` to it, keeping any path
+  (`https://example.com/peek` receives `POST /peek/v1/messages`). The relay must
+  pass on `Authorization` (your API key, as `Bearer`), `anthropic-version` and
+  `anthropic-beta` unchanged and stream the answer back. It sees your key and your
+  screenshots, so use only one you run. If the switch is on but the address isn't
+  usable, Claude captures fail with a message rather than going direct, unless
+  **Fall back** is on (off by default): then a capture whose relay failed is sent
+  straight to Anthropic instead, and the menu's last-capture line says so. Peek
+  falls back only when the relay certainly never passed the request on: it can't
+  be connected to, or it answered with its own page (a website, a redirect, its
+  own 4xx). Never after a gateway error (5xx), a connection lost mid-request, or
+  once Claude started answering, so a capture is never paid for twice. Requests
+  through the relay are not retried automatically, for the same reason. Each
+  capture tries the relay first again.
 
 ## Providers
 
@@ -96,7 +113,8 @@ account or Gemini subscription sign-in, so there is none.
 
 ## Privacy
 
-- Screenshots are kept in memory and go only to the provider you pick; they are
+- Screenshots are kept in memory and go only to the provider you pick (through
+  your own relay, if Settings → Relay is on for Claude); they are
   never written to disk, except the question pictures Save questions writes to
   the folder you chose, and with `--debug`, into
   `~/Library/Application Support/Peek/debug/`.

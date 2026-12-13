@@ -48,7 +48,7 @@ from AppKit import (
 from Foundation import NSEdgeInsetsMake
 from PyObjCTools import AppHelper
 
-from peek import store
+from peek import relay, store
 from peek.log import entry_point
 from peek.providers.base import ModelInfo, ProviderError
 from peek.providers.catalog import ProviderSpec
@@ -333,12 +333,15 @@ class KeyProviderPanel(NSObject):
             return
         self._models_loaded = True
         spec, cache = self.spec, self.key_cache
+        settings = store.load_settings()
+        use_relay, relay_url = settings.use_relay, settings.relay_url
 
         def work() -> None:
             with objc.autorelease_pool():
                 try:
                     key = cache.get()
-                    models = spec.create(key).list_models() if key else []
+                    base = relay.base_url(spec.id, use_relay, relay_url)
+                    models = spec.create(key, base_url=base).list_models() if key else []
                 except Exception as exc:
                     log.warning("Could not list %s models: %s", spec.name, exc)
                     models = []
@@ -447,6 +450,8 @@ class KeyProviderPanel(NSObject):
         self.test_button.setEnabled_(False)
         self._set_status("Testing…", DotColor.NEUTRAL)
         model, spec, cache = self.selected_model(), self.spec, self.key_cache
+        settings = store.load_settings()  # Settings → Relay applies to the test too
+        use_relay, relay_url = settings.use_relay, settings.relay_url
 
         def work() -> None:
             with objc.autorelease_pool():
@@ -454,7 +459,8 @@ class KeyProviderPanel(NSObject):
                     key = cache.get()
                     if not key:
                         raise ProviderError("not_configured", "Add your API key first")
-                    spec.create(key).test_connection(model)
+                    base = relay.base_url(spec.id, use_relay, relay_url)
+                    spec.create(key, base_url=base).test_connection(model)
                     outcome = ("Connected", DotColor.SUCCESS)
                 except ProviderError as exc:
                     outcome = (str(exc), DotColor.DANGER)
@@ -479,6 +485,15 @@ class KeyProviderPanel(NSObject):
     def _set_status(self, text: str, dot: DotColor) -> None:
         self.status_label.setStringValue_(text)
         self.status_dot.set_dot(dot)
+
+    @objc.python_method
+    def route_changed(self) -> None:
+        """Settings → Relay changed where this provider's requests go: an earlier
+        result described the old route."""
+        self._test_seq += 1  # a test still running re-runs on the new route (_tested)
+        self._models_loaded = False
+        if not self._testing:
+            self._set_status("Not tested", DotColor.NEUTRAL)
 
 
 # --- ChatGPT (Sign in with ChatGPT) ------------------------------------------------

@@ -218,6 +218,7 @@ class AppDelegate(NSObject):
         self.menu = None
         self.last_capture = None  # (question_count, time.time()) or None
         self.save_problem: str | None = None  # Save questions: why the last save failed
+        self.relay_fell_back = False  # Relay → Fall back: the last capture went direct
         self.diag = {"keychain": "not run"}
         self.diag_items = {}
         self.hotkeys: HotkeyTap | None = None
@@ -623,6 +624,9 @@ class AppDelegate(NSObject):
                 self.key_cache,
                 show_work=s.show_work,
                 save_folder=s.save_questions_folder if s.save_questions else "",
+                use_relay=s.use_relay,
+                relay_url=s.relay_url,
+                relay_fallback=s.relay_fallback,
             )
         )
 
@@ -678,6 +682,7 @@ class AppDelegate(NSObject):
         self.save_problem = next(
             (d.analysis.save_error for d in result.displays if d.analysis.save_error), None
         )
+        self.relay_fell_back = any(d.analysis.relay_fallback for d in result.displays)
         saved = sum(d.analysis.saved for d in result.displays)
         if saved:
             log.info("Capture g%d: %d question picture(s) saved", generation, saved)
@@ -872,7 +877,14 @@ class AppDelegate(NSObject):
                     w,
                     h,
                     recognizer=Recognizer(),
-                    solve=SolveConfig(self.provider, model, self.key_cache),
+                    solve=SolveConfig(
+                        self.provider,
+                        model,
+                        self.key_cache,
+                        use_relay=self.settings.use_relay,
+                        relay_url=self.settings.relay_url,
+                        relay_fallback=self.settings.relay_fallback,
+                    ),
                     debug_folder=folder,
                 )
                 elapsed = time.monotonic() - started
@@ -967,6 +979,8 @@ class AppDelegate(NSObject):
             line = last_capture_line(count, time.time() - at)
             if self.save_problem:
                 line += " · not saved"  # Save questions failed (details in the log)
+            if self.relay_fell_back:
+                line += " · relay failed, sent direct"  # Relay → Fall back
             self.menu.set_last_capture(line)
         has_answers = self.overlay is not None and self.overlay.has_answers
         self.menu.set_answers(available=has_answers, visible=self.answers_visible)

@@ -58,12 +58,13 @@ class ProviderSpec:
     fixed_models: bool  # True: exactly these (owner's choice); False: from the account
     model_prefix: str = ""  # what the account's model ids start with (not fixed lists)
 
-    def create(self, credential: str):
-        """The SDK-backed provider (imported here, on first use)."""
+    def create(self, credential: str, *, base_url: str | None = None):
+        """The SDK-backed provider (imported here, on first use). *base_url*: a relay
+        to send the requests to instead (Claude only, peek/relay.py)."""
         if self.id == "claude":
             from peek.providers.claude import ClaudeProvider
 
-            return ClaudeProvider(credential)
+            return ClaudeProvider(credential, base_url=base_url)
         if self.id == "gemini":
             from peek.providers.gemini import GeminiProvider
 

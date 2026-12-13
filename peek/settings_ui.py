@@ -65,7 +65,7 @@ from AppKit import (
 )
 from Foundation import NSURL, NSEdgeInsetsMake
 
-from peek import store
+from peek import relay, store
 from peek.log import entry_point
 from peek.provider_panels import ChatGPTPanel, KeyProviderPanel
 from peek.providers.catalog import PROVIDER_ORDER, PROVIDERS
@@ -77,10 +77,10 @@ log = logging.getLogger(__name__)
 WINDOW_WIDTH = 720
 BODY_HEIGHT = 483  # Figma: 520 minus the 37 pt title bar
 SIDEBAR_WIDTH = 189
-PANES = ("Provider", "Hotkeys & capture", "Overlay", "Show work")
+PANES = ("Provider", "Hotkeys & capture", "Overlay", "Show work", "Relay")
 SIDEBAR_CELL = "pane-cell"
 SEGMENTS = PROVIDER_ORDER  # the provider segmented control, in order
-PROVIDER, HOTKEYS, OVERLAY, SHOW_WORK = range(4)
+PROVIDER, HOTKEYS, OVERLAY, SHOW_WORK, RELAY = range(5)
 
 LABEL_WIDTH = 92  # Claude panel (frame 3:101)
 PANE_LABEL_WIDTH = 120  # Hotkeys & capture and Overlay rows (frames 3:270, 3:340)
@@ -96,6 +96,15 @@ WORK_NOTE = (
 )
 WORK_BOX_HINT = "Drag the box to move it, or an edge or corner to resize it. Arrow keys work too."
 WORK_BOX_HEIGHT = 226
+RELAY_FIELD_WIDTH = 300
+RELAY_FALLBACK_NOTE = "Send straight to Anthropic if the relay fails"
+RELAY_PLACEHOLDER = "https://your-relay.example.com"
+RELAY_NOTE = (
+    "Claude's requests go to this address instead of api.anthropic.com, and your "
+    "relay passes them on to Anthropic. Only Claude uses the relay for now; ChatGPT "
+    "and Gemini connect directly. The relay sees your API key and your screenshots, "
+    "so use only one you run. Test connection on the Provider pane checks it."
+)
 PREVIEW_MATCH_SIZE = 15.0  # the preview's question text, Figma
 
 
@@ -204,6 +213,25 @@ def login_item_note(status: int | None) -> str:
     }.get(status, "")
 
 
+def relay_status(use_relay: bool, url: str, fallback: bool = False) -> tuple[str, bool]:
+    """The line under the relay address: (text, whether it is a problem)."""
+    checked, problem = relay.check_url(url)
+    if use_relay:
+        if problem:
+            then = "Claude goes straight to Anthropic" if fallback else "Claude captures fail"
+            return f"{problem}. Until then, {then}.", True
+        host = relay.host_of(checked)
+        if fallback:
+            return (
+                f"On: Claude's requests go to {host}, or straight to Anthropic if it fails.",
+                False,
+            )
+        return f"On: Claude's requests go to {host}.", False
+    if url.strip() and problem:
+        return f"{problem}.", True
+    return "Off: Claude connects to api.anthropic.com.", False
+
+
 def text_size_title(size: int) -> str:
     return MATCH_LABEL if size == 0 else f"{size} pt"
 
@@ -307,6 +335,7 @@ class SettingsController(NSObject):
             HOTKEYS: self._build_hotkeys_pane(),
             OVERLAY: self._build_overlay_pane(),
             SHOW_WORK: self._build_show_work_pane(),
+            RELAY: self._build_relay_pane(),
         }
         table.reloadData()
         table.selectRowIndexes_byExtendingSelection_(_index_set(PROVIDER), False)
@@ -411,6 +440,7 @@ class SettingsController(NSObject):
         self.work_box.set_box(s.work_box)
         self.work_box.set_rgb(s.work_rgb)
         self.work_box.set_enabled(s.show_work)
+        self._refresh_relay()
 
     @objc.python_method
     def _save(self, **changes) -> None:
@@ -762,6 +792,98 @@ class SettingsController(NSObject):
         self._ask_for_folder(chosen)
 
     # --- Show work pane ------------------------------------------------------------
+
+    # --- Relay pane ---------------------------------------------------------------
+
+    @objc.python_method
+    def _build_relay_pane(self) -> NSView:
+        self.relay_switch = _switch(self, "relayToggled:")
+        field = NSTextField.textFieldWithString_("")
+        field.setPlaceholderString_(RELAY_PLACEHOLDER)
+        field.setTarget_(self)
+        field.setAction_("relayAddressChanged:")
+        field.cell().setSendsActionOnEndEditing_(True)  # saved on Return or leaving it
+        field.cell().setUsesSingleLineMode_(True)
+        field.cell().setScrollable_(True)
+        _fixed_width(field, RELAY_FIELD_WIDTH)
+        self.relay_field = field
+        self.relay_status = _wrapping("", RELAY_FIELD_WIDTH)
+        address = _stack(
+            [field, self.relay_status], vertical=True, spacing=6, align=NSLayoutAttributeLeading
+        )
+        self.relay_fallback_switch = _switch(self, "relayFallbackToggled:")
+        fallback = _stack(
+            [self.relay_fallback_switch, _label(RELAY_FALLBACK_NOTE, 12, secondary=True)],
+            vertical=False,
+            spacing=10,
+        )
+        card = _card(
+            [
+                _row("Use relay", self.relay_switch, width=PANE_LABEL_WIDTH, centered=True),
+                _row("Relay address", address, width=PANE_LABEL_WIDTH),
+                _row("Fall back", fallback, width=PANE_LABEL_WIDTH, centered=True),
+            ]
+        )
+        return _pane([_heading("Relay"), card, _wrapping(RELAY_NOTE, CONTENT_WIDTH)])
+
+    @objc.python_method
+    def _refresh_relay(self) -> None:
+        s = self.settings
+        self.relay_switch.setState_(
+            NSControlStateValueOn if s.use_relay else NSControlStateValueOff
+        )
+        if self.relay_field.currentEditor() is None:  # never under the user's cursor
+            self.relay_field.setStringValue_(s.relay_url)
+        self.relay_fallback_switch.setState_(
+            NSControlStateValueOn if s.relay_fallback else NSControlStateValueOff
+        )
+        self.relay_fallback_switch.setEnabled_(s.use_relay)  # only means something then
+        text, problem = relay_status(s.use_relay, s.relay_url, s.relay_fallback)
+        self.relay_status.setStringValue_(text)
+        self.relay_status.setTextColor_(
+            NSColor.systemRedColor() if problem else NSColor.secondaryLabelColor()
+        )
+
+    @objc.python_method
+    def _relay_route_changed(self) -> None:
+        for pid in relay.RELAYED_PROVIDERS:
+            panel = self.panels.get(pid)
+            if panel is not None and hasattr(panel, "route_changed"):
+                panel.route_changed()
+
+    @entry_point
+    def relayToggled_(self, sender):
+        on = sender.state() == NSControlStateValueOn
+        self._save(use_relay=on)
+        self._relay_route_changed()
+        log.info(
+            "Relay: %s",
+            f"on ({relay.host_of(self.settings.relay_url) or 'no address'})" if on else "off",
+        )
+        self._refresh_relay()
+
+    @entry_point
+    def relayFallbackToggled_(self, sender):
+        on = sender.state() == NSControlStateValueOn
+        self._save(relay_fallback=on)
+        log.info("Relay fall back: %s", "on" if on else "off")
+        self._refresh_relay()
+
+    @entry_point
+    def relayAddressChanged_(self, sender):
+        text = str(sender.stringValue() or "").strip()
+        checked, problem = relay.check_url(text)
+        value = text if problem else checked  # kept as typed until it is usable
+        if value != store.load_settings().relay_url:
+            self._save(relay_url=value)
+            if self.settings.use_relay:
+                self._relay_route_changed()
+            # The host only: a relay's path can carry its secret.
+            log.info(
+                "Relay address %s", relay.host_of(checked) if not problem else "not usable yet"
+            )
+        self.relay_field.setStringValue_(value)
+        self._refresh_relay()
 
     @objc.python_method
     def _build_show_work_pane(self) -> NSView:

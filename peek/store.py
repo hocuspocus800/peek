@@ -60,6 +60,11 @@ class Settings:
     show_work: bool = False
     work_box: list[float] = field(default_factory=lambda: list(DEFAULT_WORK_BOX))
     work_rgb: list[int] = field(default_factory=lambda: list(DEFAULT_WORK_RGB))
+    # Settings → Relay: Claude's requests go to this address instead of
+    # api.anthropic.com (peek/relay.py). Off by default; not a secret.
+    use_relay: bool = False
+    relay_url: str = ""
+    relay_fallback: bool = False  # the relay fails: straight to Anthropic (off by default)
 
     def model_for(self, provider: str) -> str | None:
         return self.models.get(provider)

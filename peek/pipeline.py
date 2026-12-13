@@ -31,7 +31,7 @@ import objc
 from PyObjCTools import AppHelper
 
 from peek import capture as capture_mod
-from peek import debug, question_pictures
+from peek import debug, question_pictures, relay
 from peek.capture import CaptureError, DisplayTarget
 from peek.figures import ZoomedFigure, figure_regions, zoomed_figures
 from peek.geometry import Rect
@@ -101,6 +101,11 @@ class SolveConfig:
     key_cache: SecretCache  # read off the main thread (the Keychain may prompt)
     show_work: bool = False  # Settings → Show work: ask for each question's working
     save_folder: str = ""  # Settings → Save questions: where the pictures go ("" = off)
+    # Settings → Relay: send this provider's requests to the user's relay (relay.py),
+    # and with relay_fallback, straight to the provider when the relay fails.
+    use_relay: bool = False
+    relay_url: str = ""
+    relay_fallback: bool = False
 
 
 @dataclass
@@ -118,6 +123,7 @@ class Analysis:
     styles: dict[str, TextStyle] = field(default_factory=dict)  # by question id
     saved: int = 0  # Save questions: pictures written
     save_error: str | None = None  # short and safe, for the log and the menu
+    relay_fallback: bool = False  # Relay → Fall back: sent straight to the provider
 
 
 @dataclass
@@ -224,7 +230,43 @@ def solve_into(
         spec = catalog.spec(solve.provider)
         if not key:
             raise ProviderError("not_configured", f"Add your {spec.vendor} API key in Settings")
-        provider = spec.create(key)
+        try:
+            base = relay.base_url(solve.provider, solve.use_relay, solve.relay_url)
+        except ProviderError as exc:
+            if not solve.relay_fallback:
+                raise
+            log.warning("Relay: %s; sending straight to %s", exc, spec.vendor)
+            base, analysis.relay_fallback = None, True
+        provider = spec.create(key, base_url=base)
+
+        def ask(sent, user_text, captions, views):
+            """One request; through the relay, once more straight to the provider
+            when the relay failed and Fall back is on."""
+            nonlocal base, provider
+            while True:
+                check()
+                try:
+                    return provider.solve(
+                        sent,
+                        user_text,
+                        solve.model,
+                        extra_images=[(c, f.image) for c, f in zip(captions, views, strict=True)],
+                        on_stream=token.add_closer if token is not None else None,
+                        show_work=solve.show_work,
+                    )
+                except ProviderError as exc:
+                    if token is not None and token.cancelled:
+                        raise Superseded from None
+                    if not (exc.relay_failed and base is not None and solve.relay_fallback):
+                        raise
+                    log.warning(
+                        "Relay failed (%s); sending this capture straight to %s",
+                        exc.kind,
+                        spec.vendor,
+                    )
+                    base, analysis.relay_fallback = None, True
+                    provider = spec.create(key)
+
         normalized = spec.frame == "normalized"
         regions, figures = _figures(cgimage, width, height, blocks, scale)
         if debug_folder is not None:
@@ -261,16 +303,8 @@ def solve_into(
                 (debug_folder / f"sent-{tier_name}.{_ext(sent)}").write_bytes(sent.data)
                 request = "\n".join([*captions, "", user_text]) if captions else user_text
                 (debug_folder / f"request-{tier_name}.txt").write_text(request, encoding="utf-8")
-            check()
             try:
-                result = provider.solve(
-                    sent,
-                    user_text,
-                    solve.model,
-                    extra_images=[(c, f.image) for c, f in zip(captions, views, strict=True)],
-                    on_stream=token.add_closer if token is not None else None,
-                    show_work=solve.show_work,
-                )
+                result = ask(sent, user_text, captions, views)
                 break
             except ProviderError as exc:
                 if token is not None and token.cancelled:

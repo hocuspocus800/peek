@@ -25,6 +25,7 @@ import httpx2
 from peek.imaging import SentImage
 from peek.providers.base import ModelInfo, ProviderError, SolveResult, VisionProvider
 from peek.providers.catalog import CLAUDE_MODELS, PROVIDERS
+from peek.relay import host_of
 from peek.schema import request_format
 
 log = logging.getLogger(__name__)
@@ -59,10 +60,24 @@ def display_name(model_id: str) -> str:
 class ClaudeProvider(VisionProvider):
     name = "claude"
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, *, base_url: str | None = None) -> None:
+        """*base_url*: the user's relay (Settings → Relay), which passes the requests
+        on to Anthropic; None for api.anthropic.com."""
         if not api_key:
             raise ProviderError("not_configured", "Add your Anthropic API key in Settings")
-        self._client = anthropic.Anthropic(api_key=api_key, timeout=TIMEOUT, max_retries=1)
+        self._relay = host_of(base_url) if base_url else None
+        # Through a relay, a redirect is its website answering (often to its home
+        # page), never Anthropic: don't follow it, so it reads as the relay's error.
+        # And no automatic retry through it: Relay → Fall back must know what became
+        # of the only attempt (a hidden first try may have reached Anthropic).
+        http_client = anthropic.DefaultHttpxClient(follow_redirects=False) if base_url else None
+        self._client = anthropic.Anthropic(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=TIMEOUT,
+            max_retries=0 if base_url else 1,
+            http_client=http_client,
+        )
 
     def list_models(self) -> list[ModelInfo]:
         return list(MODELS)
@@ -73,11 +88,16 @@ class ClaudeProvider(VisionProvider):
         try:
             info = self._client.models.retrieve(model)
         except anthropic.APIError as exc:
-            raise _map_error(exc) from None
+            raise _map_error(exc, self._relay) from None
         except httpx2.TimeoutException:
             raise ProviderError("timeout", "Anthropic did not answer in time") from None
         except httpx2.HTTPError:
-            raise ProviderError("network", "Can't reach Anthropic; check your connection") from None
+            raise ProviderError("network", _cant_reach(self._relay)) from None
+        if self._relay and (
+            getattr(info, "type", None) != "model" or not getattr(info, "id", None)
+        ):
+            # A website that answers every path with a page (status 200).
+            raise _relay_did_not_forward(self._relay)
         caps = getattr(info, "capabilities", None)
         image = getattr(caps, "image_input", None) if caps is not None else None
         if image is not None and getattr(image, "supported", True) is False:
@@ -121,15 +141,28 @@ class ClaudeProvider(VisionProvider):
             with manager as stream:
                 if on_stream is not None:
                     on_stream(stream.close)
-                message = stream.get_final_message()
+                if self._relay and "event-stream" not in str(
+                    stream.response.headers.get("content-type", "")
+                ):
+                    # Judged by what arrives, not the label: a website's page has no
+                    # events (the AssertionError below), Anthropic's answer has them.
+                    log.warning("The relay's answer isn't labelled as an event stream")
+                try:
+                    message = stream.get_final_message()
+                except AssertionError:
+                    # The SDK's own check: the stream ended without a message.
+                    if self._relay:
+                        raise _relay_did_not_forward(self._relay) from None
+                    raise ProviderError("malformed", "Claude's answer arrived incomplete") from None
         except anthropic.APIError as exc:
-            raise _map_error(exc) from None
+            raise _map_error(exc, self._relay) from None
         # Once the response has started, the SDK lets transport errors through
         # unwrapped (a Wi-Fi change or sleep in the middle of a long answer).
         except httpx2.TimeoutException:
             raise ProviderError("timeout", "Claude did not answer in time; try again") from None
         except httpx2.HTTPError:
-            raise ProviderError("network", "Lost the connection to Anthropic; try again") from None
+            where = f"your relay ({self._relay})" if self._relay else "Anthropic"
+            raise ProviderError("network", f"Lost the connection to {where}; try again") from None
 
         if message.stop_reason == "refusal":
             details = getattr(message, "stop_details", None)
@@ -155,12 +188,55 @@ class ClaudeProvider(VisionProvider):
         )
 
 
-def _map_error(exc: anthropic.APIError) -> ProviderError:
-    """Most specific first. Messages are Peek's own copy, never the server body."""
+def _cant_reach(relay: str | None) -> str:
+    if relay:
+        return f"Can't reach your relay ({relay}); check it's running and its address"
+    return "Can't reach Anthropic; check your connection"
+
+
+def _map_error(exc: anthropic.APIError, relay: str | None = None) -> ProviderError:
+    """Peek's error for *exc*; through a relay (*relay*: its host), marked
+    relay_failed when Anthropic certainly never answered (Settings → Relay → Fall
+    back may then send the request straight to Anthropic)."""
+    error = _classify(exc, relay)
+    if relay and _never_reached_anthropic(exc):
+        error.relay_failed = True
+    return error
+
+
+def _never_reached_anthropic(exc: anthropic.APIError) -> bool:
+    """Certainly never passed on to Anthropic, so sending it straight there can't be
+    paid for twice: no connection to the relay at all (refused, DNS, TLS, connect
+    timeout), or the relay answered for itself before forwarding (a 3xx/4xx without
+    Anthropic's error body: its website, a redirect, its own 404/413/429). Not: a
+    connection lost after the request went out, any 5xx (a gateway timing out while
+    Anthropic works), an error inside a stream that had started (2xx)."""
+    cause = exc.__cause__ or exc.__context__
+    if isinstance(exc, anthropic.APITimeoutError):
+        return isinstance(cause, httpx2.ConnectTimeout)
+    if isinstance(exc, anthropic.APIConnectionError):
+        return isinstance(cause, httpx2.ConnectError)
+    if isinstance(exc, anthropic.APIResponseValidationError):
+        return True  # not even JSON: its website
+    if isinstance(exc, anthropic.APIStatusError):
+        if exc.status_code < 300 or exc.status_code >= 500:
+            return False
+        body = exc.body if isinstance(exc.body, dict) else None
+        return not (body and body.get("type") == "error")
+    return False
+
+
+def _classify(exc: anthropic.APIError, relay: str | None = None) -> ProviderError:
+    """Most specific first. Messages are Peek's own copy, never the server body.
+    *relay*: the relay's host when requests go through one (Settings → Relay)."""
     if isinstance(exc, anthropic.APITimeoutError):
         return ProviderError("timeout", "Claude did not answer in time; try again")
     if isinstance(exc, anthropic.APIConnectionError):
-        return ProviderError("network", "Can't reach Anthropic; check your connection")
+        return ProviderError("network", _cant_reach(relay))
+    if relay and _not_from_anthropic(exc):
+        # A relay that doesn't pass this request on: its website answered instead.
+        log.warning("The relay answered for itself (%s)", type(exc).__name__)
+        return _relay_did_not_forward(relay)
     if isinstance(exc, anthropic.AuthenticationError):
         return ProviderError("bad_key", "Anthropic rejected the API key")
     if isinstance(exc, anthropic.PermissionDeniedError):
@@ -209,3 +285,32 @@ def _map_error(exc: anthropic.APIError) -> ProviderError:
     status = getattr(exc, "status_code", None)
     log.warning("Unexpected Anthropic error %s (status %s)", type(exc).__name__, status)
     return ProviderError("failed", "Claude request failed; see the log")
+
+
+def _relay_did_not_forward(relay: str) -> ProviderError:
+    return ProviderError(
+        "relay",
+        f"Your relay ({relay}) didn't pass the request on to Anthropic; "
+        "check its address in Settings → Relay",
+        relay_failed=True,
+    )
+
+
+def _not_from_anthropic(exc: anthropic.APIError) -> bool:
+    """An error answer that can't be Anthropic's: a web page on a 3xx/4xx (the
+    relay's website), or a 404/405 without Anthropic's error body (a route the relay
+    doesn't forward). Anthropic's own error body, and gateway errors (5xx, 408, 413,
+    429, e.g. Cloudflare in front of Anthropic), keep their usual meaning."""
+    if isinstance(exc, anthropic.APIResponseValidationError):
+        return True
+    if not isinstance(exc, anthropic.APIStatusError):
+        return False
+    body = exc.body if isinstance(exc.body, dict) else None
+    if body and body.get("type") == "error":
+        return False  # Anthropic's own error, whatever the Content-Type
+    if exc.status_code >= 500 or exc.status_code in (408, 413, 429):
+        return False
+    content_type = str(exc.response.headers.get("content-type", ""))
+    if "json" not in content_type and "event-stream" not in content_type:
+        return True
+    return exc.status_code in (404, 405)

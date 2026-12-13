@@ -52,15 +52,26 @@ class ProviderError(Exception):
             "plan_declined",  # ChatGPT: signed in without plan usage
             "usage_limit",  # ChatGPT: the plan's (or Peek's) usage limit is reached
             "not_eligible",  # ChatGPT: the plan can't be used by apps
+            "relay",  # Settings → Relay: its address is unusable, or it didn't forward
             "failed",
         }
     )
 
-    def __init__(self, kind: str, message: str, *, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        retry_after: float | None = None,
+        relay_failed: bool = False,
+    ) -> None:
         assert kind in self.KINDS, kind
         super().__init__(message)
         self.kind = kind
         self.retry_after = retry_after
+        # Settings → Relay: the relay failed and the request certainly got no answer
+        # from Anthropic, so sending it straight there can't be charged twice.
+        self.relay_failed = relay_failed
 
 
 class VisionProvider(ABC):
